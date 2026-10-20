@@ -36,6 +36,7 @@ import sounddevice as sd
 import openai
 from openai import OpenAI
 
+import audio_fix
 import winapi as w
 from overlay import Overlay
 import live_edit
@@ -101,6 +102,11 @@ SELECTION_POLL = 0.4      # как часто открытое меню/пере
 SCROLL_PX = 30            # выделение сдвинулось на экране дальше — текст прокрутили, плашка не к месту
 HOOK_CHECK = 5            # как часто проверять, жив ли хук мыши (Windows может молча его снять)
 WM_REHOOK = 0x8000 + 7    # главному потоку: переустановить хук мыши
+WAKE_GAP = 30             # секундный таймер проспал дольше — ноутбук выходил из сна
+MIC_STALL = 3             # открытый микрофон столько секунд молчит без единого блока — переоткрываем
+DEAD_RUNS = 2             # столько записей подряд без единого слова — микрофон, видимо, онемел
+DEAD_MIN_SEC = 1.0        # ...если каждую держали хотя бы столько
+DEAD_PEAK = 3000          # ...и в них не было громкого звука (речь у ноутбука даёт больше)
 
 log = logging.getLogger("dictation")
 
@@ -187,8 +193,15 @@ class Mic:
         self.preroll = collections.deque()
         self.preroll_len = 0
         self.sink = None
+        self.open_lock = threading.RLock()
+        self.last_cb = 0.0        # когда поток последний раз прислал звук
+        self.rec_peak = 0         # самый громкий отсчёт текущей записи
 
     def open(self):
+        with self.open_lock:
+            self._open()
+
+    def _open(self):
         if self.stream:
             return
         device = find_mic(self.device_name)
@@ -202,14 +215,26 @@ class Mic:
             self.rate = int(sd.query_devices(device, "input")["default_samplerate"])
             self.stream = sd.InputStream(device=device, samplerate=self.rate, channels=1, dtype="int16",
                                          blocksize=self.rate // 50, callback=self._cb)
+        self.last_cb = time.time()
         self.stream.start()
         log.info("микрофон открыт: %s (%d Гц)", sd.query_devices(device, "input")["name"], self.rate)
 
     def close(self):
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+        with self.open_lock:
+            if self.stream:
+                stream, self.stream = self.stream, None
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception as e:   # после перезапуска службы звука старый поток уже мёртв
+                    log.warning("микрофон закрылся с ошибкой: %s", e)
+
+    def reopen(self):
+        """Закрыть и открыть заново (если был открыт); идущая запись продолжает получать звук."""
+        with self.open_lock:
+            if self.stream:
+                self.close()
+                self._open()
 
     def set_target(self, rate):
         """Сменить частоту (у локальной модели и OpenAI она разная); открытый поток переоткрывается."""
@@ -245,9 +270,11 @@ class Mic:
         rms = float(np.sqrt(np.mean(x.astype(np.float32) ** 2))) / 32768.0
         db = 20 * np.log10(rms + 1e-9)
         pcm = x.tobytes()
+        self.last_cb = time.time()
         with self.lock:
             sink = self.sink
             if sink:
+                self.rec_peak = max(self.rec_peak, int(np.abs(x.astype(np.int32)).max()) if len(x) else 0)
                 sink(pcm)
             else:
                 self.preroll.append(pcm)
@@ -262,6 +289,7 @@ class Mic:
                 sink(pcm)
             self.preroll.clear()
             self.preroll_len = 0
+            self.rec_peak = 0
             self.sink = sink
 
     def detach(self):
@@ -314,6 +342,8 @@ class App:
         self.popups = (self.menu, self.bubble)
         self.rewrite_job = None
         self.last_typed = None        # что напечатала прошлая диктовка: окно, хвост текста и когда
+        self.silent_runs = 0          # записей подряд без текста — признак онемевшего микрофона
+        self.audio_fix_lock = threading.Lock()
 
         # состояние клавиши (меняется только в хуке)
         self.key_down = False
@@ -464,6 +494,79 @@ class App:
                 log.warning("хук мыши не получает событий — переустанавливаю")
                 w.user32.PostThreadMessageW(self.main_tid, WM_REHOOK, 0, 0)
             last = pos
+
+    # --- микрофон: после сна, зависший поток, «онемевший» драйвер
+
+    def mic_keeper(self):
+        """Раз в секунду: проснулся ли ноутбук и шлёт ли открытый микрофон звук."""
+        last = time.time()
+        while True:
+            time.sleep(1)
+            now = time.time()
+            gap, last = now - last, now
+            if gap > WAKE_GAP:
+                # после сна драйвер микрофона иногда отдаёт тишину, пока не перезапустить службу звука,
+                # а заметить это по тишине нельзя: в тихой комнате исправный микрофон тоже даёт почти нули
+                log.info("ноутбук проснулся (пауза %.0f с)", gap)
+                if audio_fix.task_exists():
+                    self.fix_audio("после сна")
+                else:
+                    self.reopen_mic()
+            elif self.mic.stream and now - self.mic.last_cb > MIC_STALL:
+                log.warning("микрофон перестал присылать звук — переоткрываю")
+                self.reopen_mic()
+
+    def check_silence(self, held, got_text, peak):
+        """Несколько записей подряд без единого слова и без громкого звука — перезапускаем звук."""
+        if got_text:
+            self.silent_runs = 0
+            return
+        if held < DEAD_MIN_SEC:
+            return
+        log.info("запись %.1f с без текста, пик звука %d", held, peak)
+        if peak >= DEAD_PEAK:
+            self.silent_runs = 0
+            return
+        self.silent_runs += 1
+        if self.silent_runs >= DEAD_RUNS:
+            self.silent_runs = 0
+            threading.Thread(target=self.fix_audio, args=("записи без звука", True), daemon=True).start()
+
+    def fix_audio(self, reason, tell=False, elevate=False):
+        """Перезапустить службу звука Windows и переоткрыть микрофон."""
+        if not self.audio_fix_lock.acquire(blocking=False):
+            return
+        try:
+            if not elevate and not audio_fix.task_exists():
+                if tell:
+                    self.notify("Микрофон не слышит звук. В меню в трее: «Перезапустить звук Windows». "
+                                "Чтобы Диктовка чинила это сама, один раз запустите audio_fix_setup.ps1 "
+                                "от администратора")
+                return
+            while self.session:   # не обрываем идущую запись
+                time.sleep(0.5)
+            log.info("перезапускаю службу звука (%s)", reason)
+            t = time.time()
+            ok = audio_fix.restart_audio(elevate=elevate)
+            log.info("служба звука %s за %.1f с", "перезапущена" if ok else "НЕ перезапущена", time.time() - t)
+            self.reopen_mic()
+            if tell:
+                self.notify("Перезапустил звук Windows — повторите фразу" if ok
+                            else "Не удалось перезапустить звук Windows — подробности в логе")
+        except Exception:
+            log.exception("перезапуск звука")
+        finally:
+            self.audio_fix_lock.release()
+
+    def reopen_mic(self):
+        try:
+            if self.mic.stream:
+                self.mic.reopen()
+            elif self.cfg["keep_mic_open"]:
+                self.mic.open()
+        except Exception as e:
+            log.exception("mic")
+            self.notify(f"Микрофон недоступен: {e}")
 
     # --- контроллер
 
@@ -831,6 +934,7 @@ class App:
         if not s:
             return
         self.mic.detach()
+        s.mic_peak = self.mic.rec_peak
         s.t_stop = time.time()
         s.finish()
         self.overlay.finishing()
@@ -865,11 +969,12 @@ class App:
             log.exception("fallback")
             self.notify(f"Ошибка распознавания: {e}")
         finally:
+            held = (s.t_stop or time.time()) - s.t_start
             try:
-                held = (s.t_stop or time.time()) - s.t_start
                 self.stats.session(held, text)
             except Exception:
                 log.exception("статистика")
+            self.check_silence(held, typed_any or bool(text.strip()), getattr(s, "mic_peak", 0))
             with self.active_lock:
                 self.active -= 1
                 idle = self.active == 0 and self.session is None
@@ -1169,6 +1274,9 @@ class App:
                                  else "авто") + ")",
                              self.toggle_cleanup, checked=lambda item: self.cfg["cleanup"]),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Перезапустить звук Windows (если микрофон не слышит)",
+                             lambda: threading.Thread(target=self.fix_audio, args=("из меню", True, True),
+                                                      daemon=True).start()),
             pystray.MenuItem("Открыть config.json", lambda: os.startfile(CONFIG_PATH)),
             pystray.MenuItem("Открыть лог", lambda: os.startfile(LOG_PATH)),
             pystray.MenuItem("Выход", self.quit),
@@ -1192,6 +1300,7 @@ class App:
         threading.Thread(target=self.spare_keeper, daemon=True).start()
         threading.Thread(target=self.llm_keeper, daemon=True).start()
         threading.Thread(target=self.hook_keeper, daemon=True).start()
+        threading.Thread(target=self.mic_keeper, daemon=True).start()
         if self.key and not self.local:
             threading.Thread(target=self.refill_spare, daemon=True).start()
         if self.cfg["keep_mic_open"]:
