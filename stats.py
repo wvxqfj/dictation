@@ -60,7 +60,15 @@ class Stats:
         tmp = PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False)
-        os.replace(tmp, PATH)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, PATH)
+                return
+            except PermissionError:
+                # файл на миг открыт другой программой (антивирус, синхронизация, окно настроек)
+                if attempt == 4:
+                    raise
+                time.sleep(0.1)
 
     def _add_cost(self, kind, usd):
         if usd <= 0:

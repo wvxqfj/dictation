@@ -1,5 +1,4 @@
 """Локальное распознавание: Silero VAD режет речь на фразы, GigaAM / Parakeet их распознаёт."""
-import collections
 import logging
 import queue
 import threading
@@ -9,6 +8,7 @@ import numpy as np
 
 import vocab
 from live_edit import LiveText
+from translate_live import TranslatedText
 from realtime import CLAUSE_END, EN_MAX_WORDS, EN_MIN_WORDS, SENTENCE_END, _translate_piece_impl
 
 log = logging.getLogger("dictation")
@@ -83,9 +83,8 @@ class LocalSession:
     распознаваниях подряд (LocalAgreement, как в whisper_streaming). В конце фразы — финальное
     распознавание; если оно разошлось с напечатанным, хвост фразы исправляется.
 
-    Режим перевода с локальным переводчиком (translate_engine = local): он быстрый, поэтому
-    устоявшиеся слова фразы при каждом обновлении переводятся заново целиком, на экран идут слова,
-    совпавшие в двух переводах подряд, а перевод финального текста исправляет хвост (см. _retranslator).
+    Режим перевода с локальным переводчиком (translate_engine = local): русский текст собирается и правится
+    невидимо, как в русском режиме, а на экран идёт его перевод по предложениям (translate_live.py).
 
     С переводом через OpenAI устоявшиеся слова отдаются переводчику кусками (до запятой/точки или
     по EN_MAX_WORDS слов), как синхронному переводчику. Перевод в обоих случаях идёт в отдельном
@@ -128,13 +127,16 @@ class LocalSession:
         self.streaming = bool(self.cfg.get("local_streaming", True))
         self.en = self.get_mode() == "en"
         self.retranslate = self.en and self.cfg.get("translate_engine") == "local"
-        # живая правка — для русского текста, английский она не трогает
-        self.live = LiveText(None if self.en else self.cleanup, self.can_edit, self.prior)
+        if self.retranslate:
+            # русский текст правится невидимо, как в русском режиме, а на экране — его перевод
+            self.live = TranslatedText(self.translate, self.cleanup, self.can_edit, self.prior)
+        else:
+            # живая правка — для русского текста, английский она не трогает
+            self.live = LiveText(None if self.en else self.cleanup, self.can_edit, self.prior)
         tr = None
-        if self.retranslate or (self.streaming and self.en):
+        if self.streaming and self.en and not self.retranslate:
             self.tr_q = queue.Queue()
-            tr = threading.Thread(target=self._retranslator if self.retranslate else self._translator,
-                                  daemon=True, name="local-translate")
+            tr = threading.Thread(target=self._translator, daemon=True, name="local-translate")
             tr.start()
         failed = False
         try:
@@ -235,10 +237,7 @@ class LocalSession:
             text = " ".join(self.shown_words)
             if n == len(words):
                 text = text.rstrip(".!?…")   # точка в конце обрывка — не настоящая, её поставит финал
-            if self.retranslate:
-                self.tr_q.put(("interim", text))
-            else:
-                self.live.stream_phrase(text, False)
+            self.live.stream_phrase(text, False)
         return dt
 
     def _send_stable(self, final_word):
@@ -276,55 +275,6 @@ class LocalSession:
                     out = self.live.lead() + out
                 self.live.append(out, last, editable=False)
 
-    def _retranslator(self):
-        """Перевод локальной моделью. Каждый раз переводится вся текущая фраза; незаконченное
-        предложение из прошлых фраз модель получает как уже готовое начало и продолжает его."""
-        ctx = ("", "")          # незаконченное предложение прошлых фраз: исходник и перевод
-        prev, shown = None, 0   # прошлый перевод текущей фразы (слова) и сколько его слов на экране
-        pending = collections.deque()
-        while True:
-            if not pending:
-                pending.append(self.tr_q.get())
-            while True:
-                try:
-                    pending.append(self.tr_q.get_nowait())
-                except queue.Empty:
-                    break
-            job = pending.popleft()
-            if job is None:
-                return
-            kind, src = job
-            if kind == "interim" and pending:
-                continue        # перевод уже устарел: есть текст новее
-            t0 = time.time()
-            try:
-                out = self.translate(src, ctx) if src else ""
-            except Exception as e:
-                if kind == "interim":
-                    continue
-                log.warning("перевод не удался: %s", e)
-                out = src
-            # фраза печатается через пробел, а запятую в начале модель ставит редко и не обязательно
-            out = out.lstrip(CLAUSE_END + " ")
-            if kind == "interim":
-                words = out.split()
-                n = 0
-                while (prev is not None and n < min(len(words), len(prev))
-                       and _norm(words[n]) == _norm(prev[n])):
-                    n += 1
-                prev = words
-                if n > shown:
-                    shown = n
-                    text = " ".join(words[:n])
-                    self.live.stream_phrase(text.rstrip(".!?…") if n == len(words) else text, False)
-                continue
-            log.info("фраза переведена за %.2fs: %s -> %s", time.time() - t0, src, out)
-            self.live.stream_phrase(out, True)
-            prev, shown = None, 0
-            if src:
-                ctx = (("", "") if src[-1] in SENTENCE_END
-                       else (f"{ctx[0]} {src}".strip(), f"{ctx[1]} {out}".strip()))
-
     def _phrase(self, audio):
         shown = bool(self.shown_words)
         sent = self.sent
@@ -334,17 +284,13 @@ class LocalSession:
         t0 = time.time()
         text = vocab.fix(self.engine.transcribe(audio))
         log.info("фраза %.1fs распознана за %.2fs", len(audio) / SAMPLE_RATE, time.time() - t0)
-        if self.retranslate:
-            if text or shown:
-                self.tr_q.put(("final", text))
-            return
-        if self.streaming and self.en:
+        if self.streaming and self.en and not self.retranslate:
             # уже отданные слова не трогаем — переводим только остаток фразы
             rest = text.split()[sent:]
             if rest:
                 self.tr_q.put((" ".join(rest), True))
             return
-        if self.streaming:
+        if self.streaming or self.retranslate:
             if text or shown:
                 self.live.stream_phrase(text, True)
             return

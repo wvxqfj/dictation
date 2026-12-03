@@ -15,6 +15,7 @@ import ctypes.wintypes as wt
 import io
 import json
 import logging
+import logging.handlers
 import os
 import queue
 import subprocess
@@ -100,6 +101,7 @@ PRIOR_WAIT = 0.4          # сколько первая фраза ждёт те
 VK_ESCAPE = 0x1B
 SELECTION_POLL = 0.4      # как часто открытое меню/перевод проверяет, на месте ли выделение
 SCROLL_PX = 30            # выделение сдвинулось на экране дальше — текст прокрутили, плашка не к месту
+HOOK_LOG_EVERY = 600     # предупреждение о хуке мыши — не чаще раза в 10 минут
 HOOK_CHECK = 5            # как часто проверять, жив ли хук мыши (Windows может молча его снять)
 WM_REHOOK = 0x8000 + 7    # главному потоку: переустановить хук мыши
 WAKE_GAP = 30             # секундный таймер проспал дольше — ноутбук выходил из сна
@@ -484,15 +486,22 @@ class App:
 
     def hook_keeper(self):
         """Курсор двигался, а хук мыши ничего не получил — значит, его сняли: ставим заново."""
-        last = None
+        last, logged, quiet = None, 0, 0
         while True:
             time.sleep(HOOK_CHECK)
             pt = wt.POINT()
             w.user32.GetCursorPos(ctypes.byref(pt))
             pos = (pt.x, pt.y)
             if last is not None and pos != last and time.time() - self.mouse_seen > HOOK_CHECK:
-                log.warning("хук мыши не получает событий — переустанавливаю")
+                # над окнами, запущенными от администратора, хук событий не получает вовсе, и переустановка
+                # повторяется каждые несколько секунд — в лог пишем не чаще раза в 10 минут
+                quiet += 1
+                if time.time() - logged > HOOK_LOG_EVERY:
+                    log.warning("хук мыши не получает событий — переустанавливаю (раз %d подряд)", quiet)
+                    logged = time.time()
                 w.user32.PostThreadMessageW(self.main_tid, WM_REHOOK, 0, 0)
+            elif time.time() - self.mouse_seen <= HOOK_CHECK:
+                quiet = 0
             last = pos
 
     # --- микрофон: после сна, зависший поток, «онемевший» драйвер
@@ -1336,7 +1345,9 @@ def main():
         set_autostart("--install-autostart" in sys.argv)
         return
 
-    handlers = [logging.FileHandler(LOG_PATH, encoding="utf-8")]
+    # лог не растёт бесконечно: 2 МБ, потом dictation.log.1 и .2 (старше — удаляются)
+    handlers = [logging.handlers.RotatingFileHandler(LOG_PATH, maxBytes=2_000_000, backupCount=2,
+                                                     encoding="utf-8")]
     if sys.stdout:
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, handlers=handlers,
